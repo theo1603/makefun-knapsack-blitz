@@ -1,287 +1,332 @@
-"""Exact 0/1 knapsack batch solver.
+"""Exact 0/1 knapsack solver (Python 3.13, standard library only).
 
-Reads the only file in /input (``<id>.in``) and writes one answer per
-case to /output/<id>.out.  Optional argv paths override both, which is
-only used for local testing; the graded run passes no arguments.
+Reads the only file in /input/<id>.in, writes /output/<id>.out.
+Input: T, then per case N W followed by N lines of weight value.
+Output: one maximum total value per case.
 
-Every case meets at least one bound that makes an exact method fast:
-capacity DP (n*W small), value DP (n*total_value small), meet in the
-middle (n <= 30), or everything fits.  Per case the solver first tries
-a density branch-and-bound with a node budget scaled to the cost of
-the cheapest guaranteed method: on the random-looking instances that
-bound is tight and it finishes in a few hundred nodes, far cheaper
-than any DP table.  If the budget runs out (near-equal densities make
-the bound weak), it falls back to that cheapest guaranteed method, so
-the answer is exact either way.  DP inner loops are list
-comprehensions over zip()ed slices, which measured about 3x faster
-than map(max, ...) or a Python-level loop.
+Per case, after dropping unusable items:
+  - if every usable item fits, the answer is the sum of values;
+  - otherwise a density-ordered branch-and-bound with a fractional
+    (LP) upper bound is tried under a node budget scaled to the cost
+    of the fallback method, so a hard case wastes only a fraction of
+    the fallback time before giving up;
+  - the fallback is whichever exact method is cheapest for the case
+    shape: DP over capacities, DP over values, or meet-in-the-middle.
+    Large DPs run as SWAR arithmetic on one big integer whose 64-bit
+    fields hold the DP row, so each item update is a handful of
+    C-speed big-int operations instead of a Python loop over cells.
+Every method is exact; the budget only decides which one finishes.
 """
 
+import array
 import os
-import sys
 from bisect import bisect_right
 from itertools import accumulate
 
-INF = 1 << 62
+_FIELD_MASK = (1 << 64) - 1
 
 
-def branch_and_bound(pairs, cap, node_budget):
-    """Exact answer by density branch-and-bound, or None if the node
-    budget runs out first (the caller then uses a guaranteed method).
-    """
-    items = sorted(pairs, key=lambda p: -p[1] / p[0])
-    n = len(items)
-    ws, vs = zip(*items)
-    pw = list(accumulate(ws, initial=0))
-    pv = list(accumulate(vs, initial=0))
-    # Greedy-by-density incumbent (and the best single item).
-    best = max(vs)
-    cw = cv = 0
+def solve_case(items, cap):
+    """items: list of (weight, value) with 1 <= weight <= cap, value > 0."""
+    total_w = 0
+    total_v = 0
     for w, v in items:
-        if cw + w <= cap:
-            cw += w
-            cv += v
-    if cv > best:
-        best = cv
+        total_w += w
+        total_v += v
+    if total_w <= cap:
+        return total_v
+
+    n = len(items)
+
+    # Drop copies that can never all be taken: for a given weight at
+    # most cap // weight copies fit, so only the most valuable ones of
+    # that weight can appear in an optimum.
+    if n > 200:
+        by_weight = {}
+        for w, v in items:
+            lst = by_weight.get(w)
+            if lst is None:
+                by_weight[w] = [v]
+            else:
+                lst.append(v)
+        if len(by_weight) < n:
+            kept = []
+            for w, vals in by_weight.items():
+                room = cap // w
+                if len(vals) > room:
+                    vals.sort(reverse=True)
+                    del vals[room:]
+                kept.extend((w, v) for v in vals)
+            if len(kept) < n:
+                items = kept
+                n = len(items)
+                total_v = 0
+                for w, v in items:
+                    total_v += v
+
+    # Estimated fallback cost in microseconds, from local timings:
+    # a DP cell costs ~0.03 us in SWAR form, a meet-in-the-middle
+    # subset ~0.85 us.
+    cost_cap = n * cap
+    cost_val = n * total_v
+    est_cap = 30.0 + cost_cap * 0.03
+    est_val = 30.0 + cost_val * 0.03
+    if n <= 34:
+        est_mitm = (1 << (n // 2)) * 0.85
+    else:
+        est_mitm = float("inf")
+    est_fallback = min(est_cap, est_val, est_mitm)
+
+    # Branch-and-bound first when the fallback is big enough to be
+    # worth avoiding; the node budget caps the wasted work at roughly
+    # a third of the fallback estimate (~0.55 us per node).
+    if n >= 16 and est_fallback > 400.0:
+        budget = int(est_fallback * 0.8)
+        if budget > 6000:
+            budget = 6000
+        ans = branch_and_bound(items, cap, budget)
+        if ans is not None:
+            return ans
+
+    if est_mitm <= est_cap and est_mitm <= est_val:
+        return meet_in_the_middle(items, cap)
+    if est_cap <= est_val:
+        if cap <= 3_000_000 and total_v < (1 << 62):
+            if cost_cap >= 10_000:
+                return dp_capacity_swar(items, cap)
+            return dp_capacity(items, cap)
+        return pareto_frontier(items, cap)
+    if total_v <= 3_000_000 and cap + max(w for w, v in items) < (1 << 62):
+        if cost_val >= 10_000:
+            return dp_value_swar(items, cap, total_v)
+        return dp_value(items, cap, total_v)
+    return pareto_frontier(items, cap)
+
+
+def branch_and_bound(items, cap, budget):
+    """Exact search in decreasing value/weight order with the
+    fractional-knapsack upper bound. Returns None if the node budget
+    runs out (caller falls back to another exact method)."""
+    ordered = sorted(items, key=lambda x: x[1] / x[0], reverse=True)
+    ws, vs = zip(*ordered)
+    n = len(ordered)
+    pw = [0]
+    pw.extend(accumulate(ws))
+    pv = [0]
+    pv.extend(accumulate(vs))
+
+    # Greedy incumbent.
+    best = 0
+    room = cap
+    for w, v in ordered:
+        if w <= room:
+            room -= w
+            best += v
+
+    stack = [(0, cap, 0)]
     nodes = 0
-    stack = [(0, 0, 0)]
-    pop = stack.pop
-    push = stack.append
     while stack:
-        i, cw, cv = pop()
+        i, room, val = stack.pop()
         nodes += 1
-        if nodes > node_budget:
+        if nodes > budget:
             return None
-        if cv > best:
-            best = cv
-        if i >= n:
+        if val > best:
+            best = val
+        if i == n:
             continue
-        # Fractional-knapsack upper bound on completing from item i:
-        # whole items while they fit (found by binary search on the
-        # prefix weights), then a fraction of the next item.  The
-        # bound is floored to an integer; pruning only when it is
-        # strictly below the incumbent keeps a safety margin for any
-        # float rounding in the density sort order.
-        rem = cap - cw
-        j = bisect_right(pw, pw[i] + rem, i, n + 1) - 1
-        bound = cv + pv[j] - pv[i]
-        if j < n:
-            bound += vs[j] * (rem - (pw[j] - pw[i])) // ws[j]
-        if bound < best:
+        # Fractional bound: take whole items from i while they fit,
+        # then a fraction of the next one. The +1 covers the floor
+        # (and any float-density ordering wobble, which is far below
+        # one unit at these magnitudes), so pruning is safe.
+        k = bisect_right(pw, pw[i] + room, i, n + 1) - 1
+        bound = val + pv[k] - pv[i]
+        if k < n:
+            bound += (room - (pw[k] - pw[i])) * vs[k] // ws[k] + 1
+        if bound <= best:
             continue
-        push((i + 1, cw, cv))
-        if cw + ws[i] <= cap:
-            push((i + 1, cw + ws[i], cv + vs[i]))
+        stack.append((i + 1, room, val))
+        w = ws[i]
+        if w <= room:
+            stack.append((i + 1, room - w, val + vs[i]))
     return best
 
 
-def meet_in_middle(pairs, cap):
-    """Exact answer by splitting the items in two halves."""
-    half = len(pairs) // 2
+def _field_patterns(fields):
+    """R has a 1 in each 64-bit field; H has each field's top bit."""
+    r = int.from_bytes(b"\x01\0\0\0\0\0\0\0" * fields, "little")
+    h = int.from_bytes(b"\0\0\0\0\0\0\0\x80" * fields, "little")
+    return r, h
 
-    def subsets(items):
-        out = [(0, 0)]
-        for w, v in items:
-            out += [(x + w, y + v) for x, y in out if x + w <= cap]
-        return out
 
-    right = subsets(pairs[half:])
+def dp_capacity_swar(items, cap):
+    """DP over capacities packed into one big integer.
+
+    Field i (from the top) holds dp[cap - i], the best value within
+    capacity cap - i. Taking an item of weight w shifts the row by w
+    fields; adding v * R adds v to every field at once (no field can
+    carry into its neighbour because values stay below 2^62). The
+    per-field max uses the classic SWAR compare: (dp | H) - cand has
+    a field's top bit set exactly where dp >= cand, and expanding
+    that bit to 0x7fff... gives the select mask.
+    """
+    r, h = _field_patterns(cap + 1)
+    dp = 0
+    masks = {}
+    for w, v in items:
+        mask = masks.get(w)
+        if mask is None:
+            mask = (1 << (64 * (cap - w + 1))) - 1
+            masks[w] = mask
+        cand = ((dp >> (64 * w)) + v * r) & mask
+        m = ((dp | h) - cand) & h
+        sel = m - (m >> 63)
+        dp = cand ^ ((dp ^ cand) & sel)
+    return dp & _FIELD_MASK
+
+
+def dp_value_swar(items, cap, total_v):
+    """DP over values packed into one big integer: field i holds the
+    lightest weight achieving value total_v - i (cap + 1 = unreachable
+    sentinel; a candidate built from the sentinel exceeds it, so the
+    per-field min never selects it and no clamping is needed)."""
+    fields = total_v + 1
+    r, h = _field_patterns(fields)
+    inf_big = (cap + 1) * r
+    dp = inf_big & ((1 << (64 * total_v)) - 1)  # dp[0] = 0, rest sentinel
+    masks = {}
+    for w, v in items:
+        mask = masks.get(v)
+        if mask is None:
+            mask = (1 << (64 * (total_v - v + 1))) - 1
+            masks[v] = mask
+        cand = ((dp >> (64 * v)) + w * r) & mask
+        cand |= inf_big & ~mask
+        m = ((dp | h) - cand) & h
+        sel = m - (m >> 63)  # fields where dp >= cand take cand
+        dp = dp ^ ((dp ^ cand) & sel)
+    arr = array.array("Q")
+    arr.frombytes(dp.to_bytes(8 * fields, "little"))
+    for i in range(fields):
+        if arr[i] <= cap:
+            return total_v - i
+    return 0
+
+
+def dp_capacity(items, cap):
+    dp = [0] * (cap + 1)
+    for w, v in items:
+        # The right-hand side is fully built before assignment, so dp
+        # reads are the previous row (each item taken at most once).
+        dp[w:] = [a if a >= b + v else b + v for a, b in zip(dp[w:], dp)]
+    return dp[cap]
+
+
+def dp_value(items, cap, total_v):
+    inf = cap + 1
+    dp = [inf] * (total_v + 1)
+    dp[0] = 0
+    for w, v in items:
+        dp[v:] = [a if a <= b + w else b + w for a, b in zip(dp[v:], dp)]
+    for v in range(total_v, -1, -1):
+        if dp[v] <= cap:
+            return v
+    return 0
+
+
+def pareto_frontier(items, cap):
+    """Exact fallback for shapes outside the guaranteed bounds:
+    keep every non-dominated (weight, value) pair, lightest first."""
+    states = [(0, 0)]
+    for w, v in items:
+        shifted = [(x + w, y + v) for x, y in states if x + w <= cap]
+        merged = []
+        i = j = 0
+        best_v = -1
+        a, b = states, shifted
+        while i < len(a) or j < len(b):
+            if j == len(b) or (i < len(a) and a[i][0] <= b[j][0]):
+                cand = a[i]
+                i += 1
+            else:
+                cand = b[j]
+                j += 1
+            if cand[1] > best_v:
+                merged.append(cand)
+                best_v = cand[1]
+        states = merged
+    return states[-1][1]
+
+
+def _subsets(items, cap):
+    weights = [0]
+    values = [0]
+    for w, v in items:
+        weights += [x + w for x in weights]
+        values += [x + v for x in values]
+    return [(w, v) for w, v in zip(weights, values) if w <= cap]
+
+
+def meet_in_the_middle(items, cap):
+    half = len(items) // 2
+    left = _subsets(items[:half], cap)
+    right = _subsets(items[half:], cap)
     right.sort()
-    # Pareto-prune the right half: weights ascending, values strictly
-    # increasing, so a binary search finds the best partner for any
-    # remaining capacity.
-    bw = []
-    bv = []
+    r_weights = []
+    r_values = []
     best = -1
     for w, v in right:
         if v > best:
-            bw.append(w)
-            bv.append(v)
+            r_weights.append(w)
+            r_values.append(v)
             best = v
     ans = 0
-    for w, v in subsets(pairs[:half]):
-        cand = v + bv[bisect_right(bw, cap - w) - 1]
+    for w, v in left:
+        cand = v + r_values[bisect_right(r_weights, cap - w) - 1]
         if cand > ans:
             ans = cand
     return ans
 
 
-def frontier(pairs, cap, step_budget):
-    """Exact answer via nondominated (weight, value) states, or None
-    if the cumulative state count exceeds the budget.  Very fast when
-    values are independent of weights (few states survive); the
-    budget stops it when correlated values make the frontier blow up.
-    """
-    states = [(0, 0)]
-    steps = 0
-    for w, v in pairs:
-        shifted = [(x + w, y + v) for x, y in states if x + w <= cap]
-        merged = []
-        append = merged.append
-        i = j = 0
-        ns, nh = len(states), len(shifted)
-        steps += ns + nh
-        if steps > step_budget:
-            return None
-        best = -1
-        while i < ns or j < nh:
-            if j >= nh or (i < ns and states[i][0] <= shifted[j][0]):
-                x, y = states[i]
-                i += 1
-            else:
-                x, y = shifted[j]
-                j += 1
-            if y > best:
-                if merged and merged[-1][0] == x:
-                    merged[-1] = (x, y)
-                else:
-                    append((x, y))
-                best = y
-        states = merged
-    return states[-1][1]
-
-
-def capacity_dp(pairs, cap):
-    dp = [0] * (cap + 1)
-    for w, v in pairs:
-        dp[w:] = [a if a >= b + v else b + v
-                  for a, b in zip(dp[w:], dp[:cap + 1 - w])]
-    return dp[cap]
-
-
-def value_dp(pairs, cap, total_v):
-    # dp[x] = least weight achieving exact value x (cap+1 = hopeless).
-    inf = cap + 1
-    # Ascending values keep the reachable-value frontier (hi) small
-    # for as many items as possible.
-    pairs = sorted(pairs, key=lambda p: p[1])
-    dp = [inf] * (total_v + 1)
-    dp[0] = 0
-    cur = 0
-    for w, v in pairs:
-        hi = cur + v
-        dp[v:hi + 1] = [a if a <= b + w else b + w
-                        for a, b in zip(dp[v:hi + 1], dp[:hi + 1 - v])]
-        cur = hi
-    return [i for i, x in enumerate(dp) if x <= cap][-1]
-
-
-def solve_case(ws, vs, cap):
-    if not ws or cap == 0:
-        return 0
-    if sum(ws) <= cap:
-        # Every item fits (weights are positive, so each is usable).
-        return sum(vs)
-    pairs = [(w, v) for w, v in zip(ws, vs) if w <= cap and v]
-    if not pairs:
-        return 0
-    fws, fvs = zip(*pairs)
-    total_w = sum(fws)
-    total_v = sum(fvs)
-    if total_w <= cap:
-        return total_v
-    n = len(pairs)
-
-    # Keep only the best floor(cap/w) items of each weight w when
-    # there are far more items than the capacity can hold: no feasible
-    # set uses more of them, so the optimum is unchanged.
-    if n > 500 and cap <= 10000:
-        groups = {}
-        for w, v in pairs:
-            groups.setdefault(w, []).append(v)
-        pairs = []
-        for w, values in groups.items():
-            keep = cap // w
-            if len(values) > keep:
-                values.sort(reverse=True)
-                del values[keep:]
-            pairs += [(w, v) for v in values]
-        n = len(pairs)
-        total_v = sum(v for _, v in pairs)
-        if sum(w for w, _ in pairs) <= cap:
-            return total_v
-
-    # Likewise keep only the lightest items of each value that could
-    # ever fit together, when a value DP is the likely fallback.
-    if n > 200 and total_v <= 5000000 and n * total_v < n * cap:
-        groups = {}
-        for w, v in pairs:
-            groups.setdefault(v, []).append(w)
-        pruned = []
-        for v, weights in groups.items():
-            weights.sort()
-            acc = 0
-            for w in weights:
-                acc += w
-                if acc > cap:
-                    break
-                pruned.append((w, v))
-        if len(pruned) < n:
-            pairs = pruned
-            n = len(pairs)
-            total_v = sum(v for _, v in pairs)
-            if sum(w for w, _ in pairs) <= cap:
-                return total_v
-
-    cap_cost = n * cap if cap <= 5000000 else INF
-    val_cost = n * total_v if total_v <= 5000000 else INF
-    mitm_cost = (1 << ((n + 1) // 2)) * 6 if n <= 34 else INF
-    fallback = min(cap_cost, val_cost, mitm_cost)
-
-    if fallback > 3000 and n <= 2000:
-        budget = fallback // 30
-        if budget > 3500:
-            budget = 3500
-        elif budget < 300:
-            budget = 300
-        ans = branch_and_bound(pairs, cap, budget)
-        if ans is not None:
-            return ans
-        if fallback == mitm_cost:
-            ans = frontier(pairs, cap, 40000)
-            if ans is not None:
-                return ans
-
-    if fallback == cap_cost:
-        return capacity_dp(pairs, cap)
-    if fallback == val_cost:
-        return value_dp(pairs, cap, total_v)
-    if fallback == mitm_cost:
-        return meet_in_middle(pairs, cap)
-    # No stated bound met (should not happen): frontier is exact as
-    # long as it finishes, with no budget here.
-    return frontier(pairs, cap, INF)
-
-
 def main():
-    argv = sys.argv
-    if len(argv) > 2:
-        in_path, out_path = argv[1], argv[2]
-    else:
-        name = os.listdir("/input")[0]
-        in_path = "/input/" + name
-        out_path = "/output/" + name.rsplit(".", 1)[0] + ".out"
-    with open(in_path, "rb") as f:
-        data = f.read()
+    names = os.listdir("/input")
+    name = names[0]
+    with open("/input/" + name, "rb") as fh:
+        data = fh.read()
     nums = list(map(int, data.split()))
-    if not nums:
-        answers = []
-    else:
-        answers = []
-        append = answers.append
-        p = 1
+    answers = []
+    if nums:
+        pos = 1
         for _ in range(nums[0]):
-            n = nums[p]
-            cap = nums[p + 1]
-            p += 2
-            ws = nums[p:p + 2 * n:2]
-            vs = nums[p + 1:p + 2 * n:2]
-            p += 2 * n
-            append(solve_case(ws, vs, cap))
-    with open(out_path, "w") as f:
-        f.write("\n".join(map(str, answers)))
+            n_items = nums[pos]
+            cap = nums[pos + 1]
+            pos += 2
+            end = pos + 2 * n_items
+            weights = nums[pos:end:2]
+            values = nums[pos + 1:end:2]
+            pos = end
+            if not weights:
+                answers.append("0")
+                continue
+            if max(weights) <= cap and sum(weights) <= cap:
+                # Every item fits (zero-weight items included).
+                answers.append(str(sum(v for v in values if v > 0)))
+                continue
+            base = 0
+            if min(weights) <= 0:
+                base = sum(v for w, v in zip(weights, values)
+                           if w <= 0 and v > 0)
+            items = [(w, v) for w, v in zip(weights, values)
+                     if 0 < w <= cap and v > 0]
+            if items:
+                answers.append(str(base + solve_case(items, cap)))
+            else:
+                answers.append(str(base))
+    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+    os.makedirs("/output", exist_ok=True)
+    with open("/output/" + out_name, "w") as fh:
+        fh.write("\n".join(answers))
         if answers:
-            f.write("\n")
+            fh.write("\n")
 
 
 if __name__ == "__main__":
